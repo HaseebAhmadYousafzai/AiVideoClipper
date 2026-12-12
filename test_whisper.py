@@ -17,3 +17,4 @@ for segment in segments:
     print(f"[{segment.start:.2f}s - {segment.end:.2f}s] {segment.text}")
 
 # this model is from hugging face 
+#we will use API instead  of local model due to performance issues and speed.
