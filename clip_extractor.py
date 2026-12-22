@@ -1,8 +1,10 @@
 
 import json
-import subprocess
-from pathlib import Path
 import re
+import subprocess
+import shutil
+from pathlib import Path
+
 
 # ==========================================
 # CONFIGURATION
@@ -10,90 +12,228 @@ import re
 
 BASE_DIR = Path(__file__).resolve().parent
 
-JSON_FILE = BASE_DIR / "output" / "moments.json"
-OUTPUT_DIR = BASE_DIR / "output" / "clips"
+DOWNLOAD_DIR = BASE_DIR / "downloads"
+OUTPUT_DIR = BASE_DIR / "output"
 
-# Put your downloaded video here:
-VIDEO_FILE = BASE_DIR / "output" / "input.mp4"
+JSON_FILE = OUTPUT_DIR / "moments.json"
+CLIPS_DIR = OUTPUT_DIR / "clips"
 
-FFMPEG = "ffmpeg"
-
-# ==========================================
-# HELPER FUNCTIONS
-# ==========================================
-
-def clean_filename(name):
-    name = re.sub(r'[<>:"/\\|?*]', "", name)
-    return name.strip().replace(" ", "_")
+FFMPEG = shutil.which("ffmpeg")
 
 
 # ==========================================
-# EXTRACT CLIPS
+# FIND DOWNLOADED VIDEO
 # ==========================================
 
-def extract_clips():
+def find_video():
 
-    if not JSON_FILE.exists():
-        raise FileNotFoundError(f"JSON not found: {JSON_FILE}")
-
-    if not VIDEO_FILE.exists():
+    if not DOWNLOAD_DIR.exists():
         raise FileNotFoundError(
-            f"Video not found: {VIDEO_FILE}\n"
-            "Place your downloaded video in output and name it input.mp4"
+            f"Downloads folder not found: {DOWNLOAD_DIR}"
         )
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    videos = [
+        file for file in DOWNLOAD_DIR.glob("*.mp4")
+        if file.is_file()
+    ]
 
-    with open(JSON_FILE, "r", encoding="utf-8") as file:
+    if not videos:
+        raise FileNotFoundError(
+            "No MP4 video found in downloads folder."
+        )
+
+    video = max(
+        videos,
+        key=lambda file: file.stat().st_mtime
+    )
+
+    print("\nVideo found successfully!")
+    print(f"Video: {video.name}")
+
+    return video
+
+
+# ==========================================
+# LOAD MOMENTS JSON
+# ==========================================
+
+def load_moments():
+
+    if not JSON_FILE.exists():
+        raise FileNotFoundError(
+            f"Moments JSON not found: {JSON_FILE}"
+        )
+
+    with open(
+        JSON_FILE,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
         data = json.load(file)
 
-    clips = data.get("clips", [])
+    moments = data.get("moments", [])
 
-    if not clips:
-        print("No clips found in JSON.")
-        return
+    if not moments:
+        raise ValueError(
+            "No moments found in moments.json."
+        )
 
-    for index, clip in enumerate(clips, start=1):
+    print(f"\nLoaded {len(moments)} moments.")
 
-        start = float(clip["start_seconds"])
-        end = float(clip["end_seconds"])
+    return moments
 
-        if start < 0 or end <= start:
-            print(f"Skipping invalid clip {index}")
-            continue
 
-        duration = end - start
+# ==========================================
+# CLEAN CLIP TITLE
+# ==========================================
 
-        title = clean_filename(clip.get("title", f"clip_{index}"))
+def clean_filename(title):
 
-        output_file = OUTPUT_DIR / f"{index:02d}_{title}.mp4"
+    title = re.sub(
+        r'[<>:"/\\|?*\x00-\x1f]',
+        "",
+        str(title)
+    )
 
-        command = [
-            FFMPEG,
-            "-y",
-            "-i", str(VIDEO_FILE),
-            "-ss", str(start),
-            "-t", str(duration),
-            "-map", "0:v:0",
-            "-map", "0:a?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "18",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-movflags", "+faststart",
-            str(output_file)
-        ]
+    title = re.sub(
+        r"\s+",
+        "_",
+        title.strip()
+    )
 
-        print(f"\nExtracting clip {index}: {title}")
-        print(f"Start: {start}s | End: {end}s")
+    return title[:70] or "clip"
 
-        subprocess.run(command, check=True)
 
-        print(f"Saved: {output_file}")
+# ==========================================
+# EXTRACT CLIP
+# ==========================================
 
-    print("\nAll clips extracted successfully!")
+def extract_clip(video_file, moment, index):
+
+    start = float(moment["start"])
+    end = float(moment["end"])
+
+    duration = end - start
+
+    if start < 0 or duration <= 0:
+        print(f"Skipping invalid moment {index}")
+        return False
+
+    title = clean_filename(
+        moment.get("title", f"clip_{index}")
+    )
+
+    output_file = (
+        CLIPS_DIR / f"{index:02d}_{title}.mp4"
+    )
+
+    print(f"\nExtracting clip {index}...")
+    print(f"Title: {title}")
+    print(f"Start: {start:.2f}s")
+    print(f"End: {end:.2f}s")
+    print(f"Duration: {duration:.2f}s")
+
+    command = [
+        FFMPEG,
+        "-y",
+        "-ss", str(start),
+        "-i", str(video_file),
+        "-t", str(duration),
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(output_file)
+    ]
+
+    try:
+
+        result = subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace"
+        )
+
+        print(
+            f"Successfully created: {output_file.name}"
+        )
+
+        return True
+
+    except subprocess.CalledProcessError as error:
+
+        print(f"Failed to extract clip {index}.")
+
+        print("\nFFmpeg error:")
+        print(error.stderr[-2000:])
+
+        return False
+
+
+# ==========================================
+# MAIN
+# ==========================================
+
+def main():
+
+    print("================================")
+    print("       AI VIDEO CLIPPER")
+    print("================================")
+
+    try:
+
+        if not FFMPEG:
+            raise RuntimeError(
+                "FFmpeg not found in PATH."
+            )
+
+        video_file = find_video()
+
+        moments = load_moments()
+
+        CLIPS_DIR.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        print("\nStarting clip extraction...")
+
+        successful = 0
+
+        for index, moment in enumerate(
+            moments,
+            start=1
+        ):
+
+            if extract_clip(
+                video_file,
+                moment,
+                index
+            ):
+                successful += 1
+
+        print("\n================================")
+        print("       EXTRACTION COMPLETE")
+        print("================================")
+
+        print(f"Total moments: {len(moments)}")
+        print(f"Successful clips: {successful}")
+        print(f"Failed clips: {len(moments) - successful}")
+
+        print(f"\nClips saved in: {CLIPS_DIR}")
+
+    except Exception as error:
+
+        print(f"\nERROR: {error}")
 
 
 if __name__ == "__main__":
-    extract_clips()
+    main()
