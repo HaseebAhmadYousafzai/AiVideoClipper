@@ -93,6 +93,4 @@ Currently under active development.
 - User-friendly interface.
 - Customizable clip duration.
 
-## License
 
-MIT License (if adopted).
