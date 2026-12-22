@@ -18,164 +18,103 @@ OUTPUT_FILE = BASE_DIR / "output" / "moments.json"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL = "qwen3.5:4b"
 
-MAX_CLIPS = 3
-MIN_CLIP_DURATION = 20
+NUM_MOMENTS = 5
+MIN_CLIP_DURATION = 15
 MAX_CLIP_DURATION = 60
 
 
 # ==========================================
-# HELPER FUNCTIONS
+# LOAD TRANSCRIPT
 # ==========================================
 
-def extract_json(text):
+def load_transcript():
 
-    """Extract JSON returned by the AI."""
-
-    text = text.strip()
-
-    text = re.sub(
-        r"^```(?:json)?\s*",
-        "",
-        text
-    )
-
-    text = re.sub(
-        r"\s*```$",
-        "",
-        text
-    )
-
-    return json.loads(text)
-
-
-def timestamps_to_seconds(transcript):
-
-    """
-    Read Whisper timestamps.
-
-    Example:
-    [2.29s - 41.95s] Hello world
-    """
-
-    timestamps = re.findall(
-        r"\[(\d+(?:\.\d+)?)s\s*-\s*(\d+(?:\.\d+)?)s\]",
-        transcript
-    )
-
-    if not timestamps:
-
-        raise ValueError(
-            "Could not find timestamps in transcript!"
+    if not TRANSCRIPT_FILE.exists():
+        raise FileNotFoundError(
+            f"Transcript not found: {TRANSCRIPT_FILE}"
         )
 
-    video_duration = max(
-        float(end)
-        for start, end in timestamps
+    transcript = TRANSCRIPT_FILE.read_text(
+        encoding="utf-8"
+    ).strip()
+
+    if not transcript:
+        raise ValueError("Transcript is empty.")
+
+    print("Transcript loaded successfully!")
+
+    return transcript
+
+
+# ==========================================
+# DETECT VIDEO DURATION
+# ==========================================
+
+def get_video_duration(transcript):
+
+    pattern = (
+        r"\[(\d{2}):(\d{2}):(\d{2}\.\d+)"
+        r"\s*-->\s*"
+        r"(\d{2}):(\d{2}):(\d{2}\.\d+)\]"
     )
 
-    return timestamps, video_duration
+    timestamps = re.findall(pattern, transcript)
+
+    if not timestamps:
+        raise ValueError(
+            "Could not detect Whisper timestamps."
+        )
+
+    last_timestamp = timestamps[-1]
+
+    hours = int(last_timestamp[3])
+    minutes = int(last_timestamp[4])
+    seconds = float(last_timestamp[5])
+
+    return hours * 3600 + minutes * 60 + seconds
 
 
 # ==========================================
-# STEP 1: READ LATEST TRANSCRIPT
+# CREATE AI PROMPT
 # ==========================================
 
-if not TRANSCRIPT_FILE.exists():
+def create_prompt(transcript, duration):
 
-    raise FileNotFoundError(
-        f"Transcript not found: {TRANSCRIPT_FILE}"
-    )
+    return f"""
+You are an expert short-form video editor.
 
-transcript = TRANSCRIPT_FILE.read_text(
-    encoding="utf-8"
-)
+Find the {NUM_MOMENTS} best moments for short-form videos.
 
-if not transcript.strip():
+VIDEO DURATION: {duration:.2f} seconds.
 
-    raise ValueError("Transcript is empty!")
+RULES:
 
-print("\nTranscript loaded successfully!")
-
-
-# ==========================================
-# STEP 2: DETECT VIDEO DURATION
-# ==========================================
-
-timestamps, video_duration = timestamps_to_seconds(
-    transcript
-)
-
-print(
-    f"Detected duration: {video_duration:.2f} seconds"
-)
-
-print(
-    f"Transcript segments: {len(timestamps)}"
-)
-
-
-# ==========================================
-# STEP 3: PREPARE AI PROMPT
-# ==========================================
-
-prompt = f"""
-You are an expert YouTube Shorts content editor.
-
-Analyze the following motivational video transcript.
-
-Your job is to find the BEST moments that can become
-independent YouTube Shorts.
-
-LOOK FOR:
-
-1. Powerful motivational messages.
-2. Emotional statements.
-3. Interesting life lessons.
-4. Strong opening hooks.
-5. Surprising statements.
-6. Statements that grab viewer attention.
-7. Moments with a strong conclusion.
-
-AVOID:
-
-1. Boring introductions.
-2. Repeated statements.
-3. Incomplete thoughts.
-4. Uninteresting conversations.
-5. Clips that make no sense independently.
-
-VIDEO DURATION: {video_duration:.2f} seconds.
-
-CLIP REQUIREMENTS:
-
-1. Select a maximum of {MAX_CLIPS} clips.
-2. Prefer clips between {MIN_CLIP_DURATION} and
-   {MAX_CLIP_DURATION} seconds.
-3. Each clip must make sense independently.
-4. Use timestamps from the transcript.
-5. Never invent timestamps.
-6. Never invent speech or content.
-7. Never select timestamps outside the video.
-8. Avoid selecting overlapping clips.
-9. Start clips at natural sentence boundaries.
-10. End clips after complete thoughts.
-11. Return fewer clips if there aren't enough good moments.
-12. Select the most engaging moments, not just the first moments.
+1. Find the most engaging and interesting moments.
+2. Each clip must be between 15 and 60 seconds.
+3. Use timestamps from the transcript.
+4. Start and end must be within video duration.
+5. Prefer complete sentences and meaningful sections.
+6. Prioritize strong hooks, motivation, emotions,
+   surprising statements and valuable insights.
+7. Do not invent content.
+8. Do not explain your reasoning outside JSON.
+9. Return ONLY valid JSON.
 
 IMPORTANT:
+The transcript timestamps are in this format:
+[START TIME --> END TIME]
 
-The transcript timestamps are in seconds.
+Return timestamps as numbers in seconds.
 
-Return ONLY valid JSON in this exact structure:
+EXPECTED JSON:
 
 {{
-    "clips": [
+    "moments": [
         {{
-            "start_seconds": 2.29,
-            "end_seconds": 41.95,
-            "title": "The Power of Discipline",
-            "hook": "What's stopping you?",
-            "reason": "A powerful motivational message about overcoming excuses."
+            "start": 10.5,
+            "end": 35.0,
+            "title": "Interesting moment",
+            "reason": "Powerful motivational statement"
         }}
     ]
 }}
@@ -187,301 +126,265 @@ TRANSCRIPT:
 
 
 # ==========================================
-# STEP 4: SEND REQUEST TO OLLAMA
+# CALL OLLAMA
 # ==========================================
 
-print("\nAsking Qwen AI to find interesting moments...")
+def ask_ollama(prompt):
 
-payload = {
+    print("\nAnalyzing transcript with Qwen...")
 
-    "model": MODEL,
-
-    "prompt": prompt,
-
-    "stream": False,
-
-    "think": False,
-
-    "format": "json",
-
-    "options": {
-
-        "temperature": 0.2,
-
-        "num_predict": 1200
+    payload = {
+        "model": MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "options": {
+            "temperature": 0.2,
+            "num_predict": 1500
+        }
     }
-}
 
-request_data = json.dumps(payload).encode("utf-8")
+    data = json.dumps(payload).encode("utf-8")
 
-request = urllib.request.Request(
-
-    OLLAMA_URL,
-
-    data=request_data,
-
-    headers={
-        "Content-Type": "application/json"
-    },
-
-    method="POST"
-)
-
-
-try:
-
-    with urllib.request.urlopen(
-        request,
-        timeout=600
-    ) as response:
-
-        raw_response = response.read().decode("utf-8")
-
-    result = json.loads(raw_response)
-
-    print("\n========== OLLAMA DEBUG ==========")
-
-    print("Model:", MODEL)
-
-    print("Done:", result.get("done"))
-
-    print("Done reason:", result.get("done_reason"))
-
-    print("==================================")
-
-    ai_response = result.get(
-        "response",
-        ""
-    ).strip()
-
-    if not ai_response:
-
-        raise RuntimeError(
-            "Ollama returned an empty response!"
-        )
-
-    print("\nAI analysis completed!")
-
-except urllib.error.URLError as error:
-
-    raise RuntimeError(
-        "Could not connect to Ollama. "
-        "Make sure Ollama is running."
-    ) from error
-
-except json.JSONDecodeError as error:
-
-    raise RuntimeError(
-        f"Invalid Ollama response: {error}"
-    ) from error
-
-
-# ==========================================
-# STEP 5: PARSE AI RESPONSE
-# ==========================================
-
-print("\nParsing AI response...")
-
-try:
-
-    data = extract_json(ai_response)
-
-except json.JSONDecodeError as error:
-
-    print("\nAI returned invalid JSON:")
-
-    print(ai_response)
-
-    raise RuntimeError(
-        f"Could not parse AI response: {error}"
-    ) from error
-
-
-# ==========================================
-# STEP 6: VALIDATE CLIPS
-# ==========================================
-
-clips = data.get("clips", [])
-
-if not isinstance(clips, list):
-
-    raise ValueError(
-        "AI returned an invalid clips list!"
+    request = urllib.request.Request(
+        OLLAMA_URL,
+        data=data,
+        headers={
+            "Content-Type": "application/json"
+        },
+        method="POST"
     )
-
-valid_clips = []
-
-for clip in clips:
 
     try:
 
-        start = float(clip["start_seconds"])
+        with urllib.request.urlopen(
+            request,
+            timeout=600
+        ) as response:
 
-        end = float(clip["end_seconds"])
+            result = json.loads(
+                response.read().decode("utf-8")
+            )
 
-        duration = end - start
+            return result.get("response", "")
 
-        # Check timestamps
+    except urllib.error.URLError as error:
 
-        if start < 0 or end <= start:
-            print("Skipping invalid timestamps.")
-            continue
-
-        if end > video_duration:
-            print("Skipping clip outside video duration.")
-            continue
-
-        # Check clip duration
-
-        if duration < MIN_CLIP_DURATION:
-            print("Skipping clip: too short.")
-            continue
-
-        if duration > MAX_CLIP_DURATION:
-            print("Skipping clip: too long.")
-            continue
-
-        # Read text fields
-
-        title = str(clip["title"]).strip()
-
-        hook = str(clip["hook"]).strip()
-
-        reason = str(clip["reason"]).strip()
-
-        if not title or not hook or not reason:
-            continue
-
-        valid_clips.append({
-
-            "start_seconds": start,
-
-            "end_seconds": end,
-
-            "duration": round(duration, 2),
-
-            "title": title,
-
-            "hook": hook,
-
-            "reason": reason
-
-        })
-
-    except (KeyError, TypeError, ValueError):
-
-        print("Skipping malformed clip.")
-
-        continue
-
-
-# ==========================================
-# STEP 7: REMOVE OVERLAPPING CLIPS
-# ==========================================
-
-valid_clips.sort(
-    key=lambda clip: clip["start_seconds"]
-)
-
-non_overlapping_clips = []
-
-for clip in valid_clips:
-
-    overlaps = any(
-
-        clip["start_seconds"] < existing["end_seconds"]
-        and clip["end_seconds"] > existing["start_seconds"]
-
-        for existing in non_overlapping_clips
-
-    )
-
-    if not overlaps:
-
-        non_overlapping_clips.append(clip)
-
-    else:
-
-        print(
-            f"Skipping overlapping clip: {clip['title']}"
+        raise RuntimeError(
+            f"Could not connect to Ollama: {error}"
         )
 
 
-valid_clips = non_overlapping_clips[:MAX_CLIPS]
+# ==========================================
+# EXTRACT JSON
+# ==========================================
+
+def extract_json(response):
+
+    try:
+
+        return json.loads(response)
+
+    except json.JSONDecodeError:
+
+        match = re.search(
+            r"\{.*\}",
+            response,
+            re.DOTALL
+        )
+
+        if not match:
+
+            raise ValueError(
+                "AI did not return valid JSON."
+            )
+
+        return json.loads(match.group())
 
 
 # ==========================================
-# STEP 8: SAVE RESULTS
+# VALIDATE MOMENTS
 # ==========================================
 
-if not valid_clips:
+def validate_moments(data, duration):
 
-    raise RuntimeError(
-        "No valid clips detected! "
-        "Check the transcript and AI response."
-    )
+    moments = data.get("moments", [])
 
-OUTPUT_FILE.parent.mkdir(
-    parents=True,
-    exist_ok=True
-)
+    valid_moments = []
 
-with open(
-    OUTPUT_FILE,
-    "w",
-    encoding="utf-8"
-) as file:
+    print("\n========== VALIDATION DEBUG ==========")
 
-    json.dump(
+    print(f"AI returned {len(moments)} moments.")
 
-        {
-            "clips": valid_clips
-        },
+    for index, moment in enumerate(moments, start=1):
 
-        file,
+        print(f"\nChecking moment {index}:")
 
-        indent=4,
+        try:
 
-        ensure_ascii=False
-    )
+            start = float(moment["start"])
+            end = float(moment["end"])
+
+            title = str(moment.get("title", "Untitled"))
+            reason = str(moment.get("reason", ""))
+
+            clip_duration = end - start
+
+            print(f"Start: {start}")
+            print(f"End: {end}")
+            print(f"Duration: {clip_duration}")
+
+            if start < 0:
+
+                print("REJECTED: Negative start time.")
+                continue
+
+            if end > duration:
+
+                print("REJECTED: End exceeds video duration.")
+                continue
+
+            if end <= start:
+
+                print("REJECTED: End must be greater than start.")
+                continue
+
+            if clip_duration < MIN_CLIP_DURATION:
+
+                print("REJECTED: Clip is shorter than 15 seconds.")
+                continue
+
+            if clip_duration > MAX_CLIP_DURATION:
+
+                print("REJECTED: Clip is longer than 60 seconds.")
+                continue
+
+            valid_moments.append({
+                "start": start,
+                "end": end,
+                "title": title,
+                "reason": reason
+            })
+
+            print("ACCEPTED!")
+
+        except (KeyError, TypeError, ValueError) as error:
+
+            print(f"REJECTED: Invalid moment data: {error}")
+
+    return valid_moments
 
 
 # ==========================================
-# STEP 9: DISPLAY RESULTS
+# SAVE JSON
 # ==========================================
 
-print("\n====================================")
+def save_moments(moments):
 
-print("       BEST MOMENTS IDENTIFIED")
-
-print("====================================")
-
-for index, clip in enumerate(
-    valid_clips,
-    start=1
-):
-
-    print(f"\nCLIP {index}: {clip['title']}")
-
-    print(
-        f"Start: {clip['start_seconds']:.2f}s"
+    OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
-    print(
-        f"End: {clip['end_seconds']:.2f}s"
-    )
+    with open(
+        OUTPUT_FILE,
+        "w",
+        encoding="utf-8"
+    ) as file:
 
-    print(
-        f"Duration: {clip['duration']} seconds"
-    )
+        json.dump(
+            {"moments": moments},
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
 
-    print(f"Hook: {clip['hook']}")
+    print(f"\nSaved {len(moments)} moments.")
 
-    print(f"Reason: {clip['reason']}")
+    print(f"Output: {OUTPUT_FILE}")
 
 
-print("\n====================================")
+# ==========================================
+# MAIN
+# ==========================================
 
-print("Saved results:", OUTPUT_FILE)
+def main():
 
-print("\nMoment detection completed!")
+    try:
+
+        transcript = load_transcript()
+
+        duration = get_video_duration(transcript)
+
+        print(
+            f"Detected duration: {duration:.2f} seconds"
+        )
+
+        prompt = create_prompt(
+            transcript,
+            duration
+        )
+
+        response = ask_ollama(prompt)
+
+        # DEBUG 1: RAW AI RESPONSE
+
+        print("\n========== RAW AI RESPONSE ==========")
+
+        print(response)
+
+        # PARSE JSON
+
+        data = extract_json(response)
+
+        # DEBUG 2: PARSED JSON
+
+        print("\n========== PARSED AI JSON ==========")
+
+        print(
+            json.dumps(
+                data,
+                indent=4,
+                ensure_ascii=False
+            )
+        )
+
+        # VALIDATE
+
+        moments = validate_moments(
+            data,
+            duration
+        )
+
+        # DEBUG 3: VALID MOMENTS
+
+        print("\n========== VALID MOMENTS ==========")
+
+        print(
+            json.dumps(
+                moments,
+                indent=4,
+                ensure_ascii=False
+            )
+        )
+
+        if not moments:
+
+            print("\nNo valid moments detected.")
+
+            return
+
+        # SAVE
+
+        save_moments(moments)
+
+        print("\nAnalysis completed successfully!")
+
+    except Exception as error:
+
+        print(f"\nERROR: {error}")
+
+
+if __name__ == "__main__":
+    main()
