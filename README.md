@@ -1,3 +1,4 @@
+![AI Video Clipper](assets/banner.png)
 # AI Video Clipper
 
 **Turn long-form videos into engaging short clips using AI.**
